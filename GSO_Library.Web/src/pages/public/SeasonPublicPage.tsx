@@ -72,8 +72,9 @@ export default function SeasonPublicPage() {
     setPreparingKey(key);
     setDownloadError('');
     try {
-      const downloadToken = await publicApi.prepareDownload(token!, section, submittedPassword, arrangementId);
-      publicApi.startDownload(token!, section, downloadToken, arrangementId);
+      await publicApi.prepareDownload(token!, section, submittedPassword, arrangementId);
+      await publicApi.verifyDownload(token!, section, arrangementId);
+      publicApi.startDownload(token!, section, arrangementId);
     } catch {
       setDownloadError('Download failed. Please try again.');
     } finally {

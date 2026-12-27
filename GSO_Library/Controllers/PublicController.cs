@@ -15,8 +15,11 @@ public class PublicController(
     SeasonRepository seasonRepo,
     ISeasonZipCacheService zipCache,
     InstrumentSortOrderRepository sortOrderRepo,
-    ISeasonDownloadTokenService downloadTokens) : ControllerBase
+    ISeasonDownloadTokenService downloadTokens,
+    IWebHostEnvironment env) : ControllerBase
 {
+    private const string DownloadCookie = "season_dl";
+
     private static bool ValidatePassword(Season season, string? provided)
     {
         if (season.SharePasswordHash == null) return true;
@@ -61,16 +64,26 @@ public class PublicController(
         var zipKey = zipCache.BuildZipKey(scorePartType, instrumentId, familyId, arrangementId);
         await zipCache.EnsureGeneratedAsync(season, zipKey, scorePartType, instrumentId, familyId, arrangementId);
 
-        // The browser fetches the zip via a plain link (no custom headers), so it carries this
-        // short-lived token in place of the share password.
-        return Ok(new { downloadToken = downloadTokens.Create(season) });
+        // The browser fetches the zip via a plain link, which can't send the X-Share-Password
+        // header, so this short-lived HttpOnly cookie stands in for the password on that request.
+        // It's scoped to this season's endpoints and never appears in a URL or request log.
+        Response.Cookies.Append(DownloadCookie, downloadTokens.Create(season), new CookieOptions
+        {
+            HttpOnly = true,
+            SameSite = SameSiteMode.Strict,
+            // Cloud Run terminates TLS before the app, so Request.IsHttps is false in production.
+            Secure = env.IsProduction() || Request.IsHttps,
+            Path = $"/api/public/seasons/{token}",
+            MaxAge = SeasonDownloadTokenService.Lifetime,
+        });
+        return NoContent();
     }
 
     [HttpGet("seasons/{token}/download")]
+    [HttpHead("seasons/{token}/download")]
     public async Task<IActionResult> Download(string token,
         [FromQuery] string? scorePartType = null, [FromQuery] int? instrumentId = null,
-        [FromQuery] int? familyId = null, [FromQuery] int? arrangementId = null,
-        [FromQuery] string? dt = null)
+        [FromQuery] int? familyId = null, [FromQuery] int? arrangementId = null)
     {
         if (scorePartType != null && !ScorePartType.All.Contains(scorePartType))
             return BadRequest("Invalid scorePartType");
@@ -79,14 +92,24 @@ public class PublicController(
         if (season == null) return NotFound();
 
         var pw = Request.Headers["X-Share-Password"].FirstOrDefault();
-        if (!ValidatePassword(season, pw) && !downloadTokens.Validate(dt, season)) return Unauthorized();
+        if (!ValidatePassword(season, pw) && !downloadTokens.Validate(Request.Cookies[DownloadCookie], season))
+            return Unauthorized();
 
         if (arrangementId.HasValue && !season.Arrangements.Any(a => a.Id == arrangementId.Value && a.QualifiesForEnsemble(season.EnsembleId)))
             return BadRequest("Invalid arrangementId");
 
+        var zipKey = zipCache.BuildZipKey(scorePartType, instrumentId, familyId, arrangementId);
+
+        // HEAD lets the page confirm auth and zip availability before handing off to the
+        // browser's download manager, so failures can be shown in the page.
+        if (HttpMethods.IsHead(Request.Method))
+        {
+            await zipCache.EnsureGeneratedAsync(season, zipKey, scorePartType, instrumentId, familyId, arrangementId);
+            return Ok();
+        }
+
         await seasonRepo.RecordFileDownloadAsync(season.Id);
 
-        var zipKey = zipCache.BuildZipKey(scorePartType, instrumentId, familyId, arrangementId);
         var (stream, zipFileName) = await zipCache.GetOrGenerateAsync(season, zipKey, scorePartType, instrumentId, familyId, arrangementId);
         return File(stream, "application/zip", zipFileName);
     }
