@@ -17,7 +17,8 @@ export const publicApi = {
       headers: password ? { 'X-Share-Password': password } : undefined,
     }).then((r) => r.data),
 
-  prepareDownload: async (token: string, section: DownloadSection | null, password?: string, arrangementId?: number | null) => {
+  // Builds (or warms) the zip and returns a short-lived token that authorizes the download link.
+  prepareDownload: async (token: string, section: DownloadSection | null, password?: string, arrangementId?: number | null): Promise<string> => {
     const params = buildDownloadParams(section, arrangementId);
     const qs = params.size ? `?${params}` : '';
     const response = await fetch(`/api/public/seasons/${token}/prepare-download${qs}`, {
@@ -25,23 +26,20 @@ export const publicApi = {
       headers: password ? { 'X-Share-Password': password } : {},
     });
     if (!response.ok) throw new Error('Preparation failed');
+    const body = (await response.json()) as { downloadToken: string };
+    return body.downloadToken;
   },
 
-  downloadZip: async (token: string, section: DownloadSection | null, password?: string, arrangementId?: number | null) => {
+  // Hands the download to the browser's download manager rather than buffering it in memory,
+  // so large zips get native progress, resume, and clear failure reasons.
+  startDownload: (token: string, section: DownloadSection | null, downloadToken: string, arrangementId?: number | null) => {
     const params = buildDownloadParams(section, arrangementId);
-    const qs = params.size ? `?${params}` : '';
-    const response = await fetch(`/api/public/seasons/${token}/download${qs}`, {
-      headers: password ? { 'X-Share-Password': password } : {},
-    });
-    if (!response.ok) throw new Error('Download failed');
-    const disposition = response.headers.get('Content-Disposition') ?? '';
-    const match = disposition.match(/filename="([^"]+)"/);
-    const fileName = match ? match[1] : (section ? `${section.label}.zip` : 'Season.zip');
-    const blob = await response.blob();
+    params.set('dt', downloadToken);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = fileName;
+    a.href = `/api/public/seasons/${token}/download?${params}`;
+    a.download = '';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(a.href);
+    a.remove();
   },
 };

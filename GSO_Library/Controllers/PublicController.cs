@@ -14,7 +14,8 @@ namespace GSO_Library.Controllers;
 public class PublicController(
     SeasonRepository seasonRepo,
     ISeasonZipCacheService zipCache,
-    InstrumentSortOrderRepository sortOrderRepo) : ControllerBase
+    InstrumentSortOrderRepository sortOrderRepo,
+    ISeasonDownloadTokenService downloadTokens) : ControllerBase
 {
     private static bool ValidatePassword(Season season, string? provided)
     {
@@ -59,13 +60,17 @@ public class PublicController(
 
         var zipKey = zipCache.BuildZipKey(scorePartType, instrumentId, familyId, arrangementId);
         await zipCache.EnsureGeneratedAsync(season, zipKey, scorePartType, instrumentId, familyId, arrangementId);
-        return NoContent();
+
+        // The browser fetches the zip via a plain link (no custom headers), so it carries this
+        // short-lived token in place of the share password.
+        return Ok(new { downloadToken = downloadTokens.Create(season) });
     }
 
     [HttpGet("seasons/{token}/download")]
     public async Task<IActionResult> Download(string token,
         [FromQuery] string? scorePartType = null, [FromQuery] int? instrumentId = null,
-        [FromQuery] int? familyId = null, [FromQuery] int? arrangementId = null)
+        [FromQuery] int? familyId = null, [FromQuery] int? arrangementId = null,
+        [FromQuery] string? dt = null)
     {
         if (scorePartType != null && !ScorePartType.All.Contains(scorePartType))
             return BadRequest("Invalid scorePartType");
@@ -74,7 +79,7 @@ public class PublicController(
         if (season == null) return NotFound();
 
         var pw = Request.Headers["X-Share-Password"].FirstOrDefault();
-        if (!ValidatePassword(season, pw)) return Unauthorized();
+        if (!ValidatePassword(season, pw) && !downloadTokens.Validate(dt, season)) return Unauthorized();
 
         if (arrangementId.HasValue && !season.Arrangements.Any(a => a.Id == arrangementId.Value && a.QualifiesForEnsemble(season.EnsembleId)))
             return BadRequest("Invalid arrangementId");

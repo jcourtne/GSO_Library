@@ -148,6 +148,7 @@ builder.Services.AddScoped<AuditEventRepository>();
 
 builder.Services.AddScoped<ISeasonZipCacheService, SeasonZipCacheService>();
 builder.Services.AddScoped<IEnsembleAccessService, EnsembleAccessService>();
+builder.Services.AddSingleton<ISeasonDownloadTokenService>(new SeasonDownloadTokenService(secretKey, TimeProvider.System));
 
 // Pre-generate the "download all" share zip when a season share link is configured
 builder.Services.AddSingleton<ISeasonZipWarmupQueue, SeasonZipWarmupQueue>();

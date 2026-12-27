@@ -929,11 +929,112 @@ public class SeasonsControllerTests : IntegrationTestBase
         var anon = GetUnauthenticatedClient();
 
         var prepare = await anon.PostAsync($"/api/public/seasons/{token}/prepare-download?arrangementId={arr}", null);
-        Assert.Equal(HttpStatusCode.NoContent, prepare.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, prepare.StatusCode);
+        var prepared = await prepare.Content.ReadFromJsonAsync<JsonElement>(JsonOpts);
+        Assert.False(string.IsNullOrEmpty(prepared.GetProperty("downloadToken").GetString()));
 
         var download = await anon.GetAsync($"/api/public/seasons/{token}/download?arrangementId={arr}");
         Assert.Equal(HttpStatusCode.OK, download.StatusCode);
         Assert.Equal(new[] { "prep.pdf" }, ZipEntryNames(await download.Content.ReadAsByteArrayAsync()));
+    }
+
+    private async Task<string> ConfigurePasswordShareAsync(HttpClient client, int seasonId, string password)
+    {
+        var response = await client.PostAsJsonAsync($"/api/seasons/{seasonId}/share", new
+        {
+            IncludePdf = true,
+            IncludeNotation = false,
+            IncludePlayback = false,
+            Password = password,
+        });
+        response.EnsureSuccessStatusCode();
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>(JsonOpts);
+        return body.GetProperty("token").GetString()!;
+    }
+
+    private async Task<string> PrepareDownloadTokenAsync(string shareToken, string? password)
+    {
+        var anon = GetUnauthenticatedClient();
+        if (password != null) anon.DefaultRequestHeaders.Add("X-Share-Password", password);
+        var prepare = await anon.PostAsync($"/api/public/seasons/{shareToken}/prepare-download", null);
+        Assert.Equal(HttpStatusCode.OK, prepare.StatusCode);
+        var body = await prepare.Content.ReadFromJsonAsync<JsonElement>(JsonOpts);
+        return body.GetProperty("downloadToken").GetString()!;
+    }
+
+    [Fact]
+    public async Task Download_PasswordProtected_WithDownloadTokenAndNoHeader_Succeeds()
+    {
+        var client = await GetLibrarianClientAsync();
+        var ensemble = await CreateEnsembleAsync("Ens_DlTok");
+        var season = await CreateSeasonAsync(client, ensemble.Id, "Season_DlTok");
+        var arr = await CreateArrangementAsync(client, "Arr_DlTok");
+        await UploadPdfAsync(client, arr, "tok.pdf");
+        await AddArrangementToSeasonAsync(client, ensemble.Id, season.Id, arr);
+        var shareToken = await ConfigurePasswordShareAsync(client, season.Id, "secret123");
+
+        var dt = await PrepareDownloadTokenAsync(shareToken, "secret123");
+
+        var anon = GetUnauthenticatedClient();
+        var download = await anon.GetAsync($"/api/public/seasons/{shareToken}/download?dt={Uri.EscapeDataString(dt)}");
+        Assert.Equal(HttpStatusCode.OK, download.StatusCode);
+        Assert.Equal("attachment", download.Content.Headers.ContentDisposition?.DispositionType);
+        Assert.Equal(new[] { "Arr_DlTok/tok.pdf" }, ZipEntryNames(await download.Content.ReadAsByteArrayAsync()));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("garbage")]
+    [InlineData("Zm9v.YmFy")]
+    public async Task Download_PasswordProtected_WithoutValidTokenOrHeader_Returns401(string? dt)
+    {
+        var client = await GetLibrarianClientAsync();
+        var ensemble = await CreateEnsembleAsync($"Ens_DlBadTok_{dt}");
+        var season = await CreateSeasonAsync(client, ensemble.Id, $"Season_DlBadTok_{dt}");
+        var shareToken = await ConfigurePasswordShareAsync(client, season.Id, "secret123");
+
+        var anon = GetUnauthenticatedClient();
+        var url = $"/api/public/seasons/{shareToken}/download" + (dt != null ? $"?dt={Uri.EscapeDataString(dt)}" : "");
+        var download = await anon.GetAsync(url);
+        Assert.Equal(HttpStatusCode.Unauthorized, download.StatusCode);
+    }
+
+    [Fact]
+    public async Task Download_TokenFromAnotherSeason_Returns401()
+    {
+        var client = await GetLibrarianClientAsync();
+        var ensemble = await CreateEnsembleAsync("Ens_DlTokCross");
+        var seasonA = await CreateSeasonAsync(client, ensemble.Id, "Season_DlTokCrossA");
+        var seasonB = await CreateSeasonAsync(client, ensemble.Id, "Season_DlTokCrossB");
+        var shareA = await ConfigurePasswordShareAsync(client, seasonA.Id, "secret123");
+        var shareB = await ConfigurePasswordShareAsync(client, seasonB.Id, "secret123");
+
+        var dtA = await PrepareDownloadTokenAsync(shareA, "secret123");
+
+        var anon = GetUnauthenticatedClient();
+        var download = await anon.GetAsync($"/api/public/seasons/{shareB}/download?dt={Uri.EscapeDataString(dtA)}");
+        Assert.Equal(HttpStatusCode.Unauthorized, download.StatusCode);
+    }
+
+    [Fact]
+    public async Task Download_TokenIssuedBeforePasswordChange_Returns401()
+    {
+        var client = await GetLibrarianClientAsync();
+        var ensemble = await CreateEnsembleAsync("Ens_DlTokPwChange");
+        var season = await CreateSeasonAsync(client, ensemble.Id, "Season_DlTokPwChange");
+        var shareToken = await ConfigurePasswordShareAsync(client, season.Id, "secret123");
+        var dt = await PrepareDownloadTokenAsync(shareToken, "secret123");
+
+        var reshared = await ConfigurePasswordShareAsync(client, season.Id, "newsecret456");
+        Assert.Equal(shareToken, reshared);
+
+        var anon = GetUnauthenticatedClient();
+        var stale = await anon.GetAsync($"/api/public/seasons/{shareToken}/download?dt={Uri.EscapeDataString(dt)}");
+        Assert.Equal(HttpStatusCode.Unauthorized, stale.StatusCode);
+
+        var freshDt = await PrepareDownloadTokenAsync(shareToken, "newsecret456");
+        var fresh = await anon.GetAsync($"/api/public/seasons/{shareToken}/download?dt={Uri.EscapeDataString(freshDt)}");
+        Assert.Equal(HttpStatusCode.OK, fresh.StatusCode);
     }
 
     [Fact]
